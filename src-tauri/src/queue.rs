@@ -3,7 +3,7 @@ use crate::models::{
 };
 use crate::video_urls::normalize_video_url;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -13,10 +13,19 @@ pub(crate) struct RecoveredDownload {
     pub(crate) error: String,
 }
 #[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct PlaylistAttempt {
+    batch: String,
+    // A fresh job ID keeps completion receipts from different attempts separate.
+    retry_of: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct QueueData {
     pub(crate) format_version: u32,
     pub(crate) pending: VecDeque<DownloadJob>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) playlist_attempts: BTreeMap<String, PlaylistAttempt>,
     pub(crate) active: Option<DownloadJob>,
     pub(crate) interrupted: Vec<RecoveredDownload>,
     pub(crate) auto_start: bool,
@@ -40,6 +49,7 @@ impl Default for QueueData {
         Self {
             format_version: 1,
             pending: VecDeque::new(),
+            playlist_attempts: BTreeMap::new(),
             active: None,
             interrupted: Vec::new(),
             auto_start: true,
@@ -247,23 +257,70 @@ pub(crate) fn enqueue_jobs(state: &QueueState, jobs: Vec<DownloadJob>) -> Result
         Ok(())
     })
 }
+// Tag the whole batch atomically, before the worker can claim its first item.
+pub(crate) fn enqueue_playlist_jobs(state: &QueueState, jobs: Vec<DownloadJob>) -> Result<(), String> {
+    state.update(|data| {
+        let batch = uuid::Uuid::new_v4().to_string();
+        for job in jobs {
+            data.playlist_attempts.insert(job.id.clone(), PlaylistAttempt {
+                batch: batch.clone(),
+                retry_of: None,
+            });
+            data.pending.push_back(job);
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn is_playlist_job(state: &QueueState, id: &str) -> bool {
+    state.data.lock().map(|data| data.playlist_attempts.contains_key(id)).unwrap_or(false)
+}
+
+pub(crate) fn retry_scheduled_for(state: &QueueState, id: &str) -> bool {
+    state.data.lock().map(|data| {
+        data.playlist_attempts.values().any(|attempt| attempt.retry_of.as_deref() == Some(id))
+    }).unwrap_or(false)
+}
+
+fn defer_playlist_failure(data: &mut QueueData, mut job: DownloadJob, attempt: PlaylistAttempt) {
+    let original_id = std::mem::replace(&mut job.id, uuid::Uuid::new_v4().to_string());
+    // Insert after every remaining original or retry in this specific batch,
+    // not at the end of the global queue. Earlier failures retain FIFO order.
+    let index = data.pending.iter().rposition(|pending| {
+        data.playlist_attempts.get(&pending.id).is_some_and(|other| other.batch == attempt.batch)
+    }).map_or(0, |index| index + 1);
+    data.playlist_attempts.insert(job.id.clone(), PlaylistAttempt {
+        batch: attempt.batch,
+        retry_of: Some(original_id),
+    });
+    data.pending.insert(index, job);
+}
+
 pub(crate) fn remove_queued_job(state: &QueueState, id: &str) -> Result<bool, String> {
     state.update(|data| {
         let before = data.pending.len() + data.interrupted.len();
         data.pending.retain(|job| job.id != id);
         data.interrupted.retain(|entry| entry.job.id != id);
-        Ok(before != data.pending.len() + data.interrupted.len())
+        let removed = before != data.pending.len() + data.interrupted.len();
+        if removed {
+            data.playlist_attempts.remove(id);
+        }
+        Ok(removed)
     })
 }
 pub(crate) fn remove_waiting_at(state: &QueueState, number: usize) -> Result<DownloadJob, String> {
     state.update(|data| {
         let index = number.checked_sub(1).ok_or("Queue numbering starts at 1")?;
         if index < data.pending.len() {
-            return Ok(data.pending.remove(index).expect("valid index"));
+            let job = data.pending.remove(index).expect("valid index");
+            data.playlist_attempts.remove(&job.id);
+            return Ok(job);
         }
         let index = index - data.pending.len();
         if index < data.interrupted.len() {
-            return Ok(data.interrupted.remove(index).job);
+            let job = data.interrupted.remove(index).job;
+            data.playlist_attempts.remove(&job.id);
+            return Ok(job);
         }
         Err(format!("No waiting queue item at position {number}"))
     })
@@ -276,6 +333,7 @@ pub(crate) fn retry_interrupted(state: &QueueState, id: &str) -> Result<Download
             .position(|entry| entry.job.id == id)
             .ok_or("Interrupted job not found")?;
         let mut job = data.interrupted.remove(index).job;
+        data.playlist_attempts.remove(&job.id);
         job.id = uuid::Uuid::new_v4().to_string();
         data.pending.push_back(job.clone());
         Ok(job)
@@ -313,15 +371,20 @@ pub(crate) fn finalize_active_job_event(
         }
         let mut next = data.clone();
         if let Some(job) = next.active.take() {
-            if processes
-                .shutting_down
-                .load(std::sync::atomic::Ordering::SeqCst)
-                && event.state != DownloadState::Success
-            {
-                next.interrupted.push(crate::queue_store::recovered(
-                    job,
-                    event.output_path.clone(),
-                ));
+            let attempt = next.playlist_attempts.remove(&job.id);
+            if processes.shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
+                if event.state != DownloadState::Success {
+                    next.interrupted.push(crate::queue_store::recovered(
+                        job,
+                        event.output_path.clone(),
+                    ));
+                }
+            } else if event.state == DownloadState::Error {
+                if let Some(attempt) = attempt.filter(|attempt| attempt.retry_of.is_none()) {
+                    defer_playlist_failure(&mut next, job, attempt);
+                    let error = event.error.get_or_insert_with(|| "Download failed.".into());
+                    error.push_str(" Queued for one retry after the playlist's initial pass.");
+                }
             }
         }
         next.active_video_key = None;

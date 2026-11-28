@@ -104,6 +104,12 @@ impl QueueStore {
             interrupted.push(entry);
         }
         data.interrupted = interrupted;
+        // Only pending playlist attempts remain eligible for automatic retry.
+        // Interrupted jobs require the user's existing explicit recovery action.
+        let pending_ids: HashSet<_> = data.pending.iter().map(|job| job.id.as_str()).collect();
+        let before = data.playlist_attempts.len();
+        data.playlist_attempts.retain(|id, _| pending_ids.contains(id.as_str()));
+        changed |= before != data.playlist_attempts.len();
         drop(conn);
         if changed {
             self.save(&mut data)?;

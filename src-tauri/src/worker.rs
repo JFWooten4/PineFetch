@@ -69,12 +69,28 @@ pub(super) fn enqueue_download_jobs(
     let ids = jobs.iter().map(|job| job.id.clone()).collect::<Vec<_>>();
 
     crate::queue::enqueue_jobs(&state.queue, jobs)?;
+    publish_enqueued_jobs(app, state)?;
+    Ok(ids)
+}
 
+pub(super) fn enqueue_playlist_jobs(
+    app: &AppHandle,
+    state: &AppState,
+    jobs: Vec<DownloadJob>,
+) -> Result<(), String> {
+    if jobs.is_empty() {
+        return Ok(());
+    }
+    crate::queue::enqueue_playlist_jobs(&state.queue, jobs)?;
+    publish_enqueued_jobs(app, state)
+}
+
+fn publish_enqueued_jobs(app: &AppHandle, state: &AppState) -> Result<(), String> {
     emit_queue(app, &state.queue)?;
     if is_queue_auto_start_enabled(&state.queue)? {
         ensure_worker(app, state)?;
     }
-    Ok(ids)
+    Ok(())
 }
 
 pub(super) fn stop_active_download_on_exit(state: &AppState) {
@@ -181,16 +197,21 @@ pub(super) fn finish_active_job_with_side_effect(
     succeeded
 }
 
-pub(super) fn notify_queue_completed(app: &AppHandle, state: &AppState, summary: &QueueRunSummary) {
+pub(super) fn notify_queue_completed(app: &AppHandle, state: &AppState, summary: &QueueRunSummary, playlist_seen: bool) {
     let enabled = state
         .config
         .lock()
         .map(|config| config.notifications_enabled)
         .unwrap_or(false);
-    if !summary.should_notify(enabled) {
+    if !summary.should_notify(enabled) && !(enabled && playlist_seen && summary.started > 0) {
         return;
     }
-    let body = format!("All {} downloads finished successfully.", summary.succeeded);
+    let body = if summary.succeeded == summary.started {
+        format!("All {} downloads finished successfully.", summary.succeeded)
+    } else {
+        format!("{} of {} downloads finished successfully; {} not completed.",
+            summary.succeeded, summary.started, summary.started.saturating_sub(summary.succeeded))
+    };
     if let Err(err) = show_queue_notification(app, &body) {
         emit_log(
             app,
@@ -282,6 +303,7 @@ pub(super) fn ensure_worker(app: &AppHandle, state: &AppState) -> Result<(), Str
 
     let handle = thread::spawn(move || {
         let mut summary = QueueRunSummary::default();
+        let mut playlist_seen = false;
         loop {
             let state_handle = app_handle.state::<AppState>();
             let (job_opt, paused) = match next_worker_job(
@@ -308,7 +330,7 @@ pub(super) fn ensure_worker(app: &AppHandle, state: &AppState) -> Result<(), Str
                 Some(job) => job,
                 None => {
                     if !paused {
-                        notify_queue_completed(&app_handle, &state_handle, &summary);
+                        notify_queue_completed(&app_handle, &state_handle, &summary, playlist_seen);
                     }
                     let _ = emit_queue(&app_handle, &state_handle.queue);
                     emit_queue_status(&app_handle, &state_handle.queue);
@@ -321,6 +343,7 @@ pub(super) fn ensure_worker(app: &AppHandle, state: &AppState) -> Result<(), Str
             let _ = emit_queue(&app_handle, &state_handle.queue);
 
             summary.started += 1;
+            playlist_seen |= crate::queue::is_playlist_job(&state_handle.queue, &job.id);
 
             emit_state(
                 &app_handle,
@@ -528,6 +551,11 @@ pub(super) fn ensure_worker(app: &AppHandle, state: &AppState) -> Result<(), Str
                 }
             }
 
+            // A deferred first failure is not a final result. Count the retry
+            // as the same logical download when it is eventually attempted.
+            if crate::queue::retry_scheduled_for(&state_handle.queue, &job.id) {
+                summary.started -= 1;
+            }
             let _ = emit_queue(&app_handle, &state_handle.queue);
         }
     });

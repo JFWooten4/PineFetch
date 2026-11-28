@@ -876,7 +876,7 @@ pub(crate) async fn enqueue_playlist(
             config.youtube_cookie_browser.as_deref(),
         )?;
         let result = crate::youtube_playlist::build_jobs(request, playlist, &config, output_dir);
-        crate::worker::enqueue_download_jobs(&app, &state, result.jobs.clone())?;
+        crate::worker::enqueue_playlist_jobs(&app, &state, result.jobs.clone())?;
         Ok::<_, String>(result)
     })
     .await

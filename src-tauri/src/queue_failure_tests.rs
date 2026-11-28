@@ -241,3 +241,66 @@ fn concurrent_enqueue_keeps_each_batch_contiguous_without_losing_jobs() {
         .collect();
     assert!(ids == ["a1", "a2", "b1", "b2"] || ids == ["b1", "b2", "a1", "a2"]);
 }
+
+#[test]
+fn playlist_failures_get_one_ordered_pass_before_the_next_batch() {
+    let queue = QueueState::default();
+    let processes = ProcessState::default();
+    let mut first = job("one");
+    first.format = "ba/b".into();
+    first.extract_audio = true;
+    first.audio_format = Some("mp3".into());
+    let original = first.clone();
+    crate::queue::enqueue_playlist_jobs(&queue, vec![first, job("two"), job("three"), job("four")]).unwrap();
+    crate::queue::enqueue_playlist_jobs(&queue, vec![job("other-batch")]).unwrap();
+    enqueue_jobs(&queue, vec![job("standalone")]).unwrap();
+
+    for (id, terminal) in [
+        ("one", DownloadState::Error),
+        ("two", DownloadState::Success),
+        ("three", DownloadState::Error),
+        ("four", DownloadState::Cancelled),
+    ] {
+        let active = next_worker_job(&queue, &processes.current_job_id).unwrap().0.unwrap();
+        assert_eq!(active.id, id);
+        finalize_active_job_event(&processes, &queue, event(id, terminal), || Ok(()));
+    }
+    let retry = next_worker_job(&queue, &processes.current_job_id).unwrap().0.unwrap();
+    assert_ne!(retry.id, original.id);
+    let mut restored = retry.clone();
+    restored.id = original.id.clone();
+    assert_eq!(serde_json::to_value(restored).unwrap(), serde_json::to_value(original).unwrap());
+    finalize_active_job_event(&processes, &queue, event(&retry.id, DownloadState::Error), || Ok(()));
+    let retry = next_worker_job(&queue, &processes.current_job_id).unwrap().0.unwrap();
+    assert_ne!(retry.id, "three");
+    finalize_active_job_event(&processes, &queue, event(&retry.id, DownloadState::Success), || Ok(()));
+    for id in ["other-batch", "standalone"] {
+        let active = next_worker_job(&queue, &processes.current_job_id).unwrap().0.unwrap();
+        assert_eq!(active.id, id);
+        finalize_active_job_event(&processes, &queue, event(id, DownloadState::Success), || Ok(()));
+    }
+    assert!(next_worker_job(&queue, &processes.current_job_id).unwrap().0.is_none());
+    assert!(queue.data.lock().unwrap().playlist_attempts.is_empty());
+}
+
+#[test]
+fn deferred_playlist_retry_is_persistable_and_cancellation_does_not_requeue() {
+    let queue = QueueState::default();
+    let processes = ProcessState::default();
+    crate::queue::enqueue_playlist_jobs(&queue, vec![job("first"), job("last")]).unwrap();
+    next_worker_job(&queue, &processes.current_job_id).unwrap();
+    finalize_active_job_event(&processes, &queue, event("first", DownloadState::Error), || Ok(()));
+    let saved = serde_json::to_string(&*queue.data.lock().unwrap()).unwrap();
+    let restored: crate::queue::QueueData = serde_json::from_str(&saved).unwrap();
+    let queue = QueueState::default();
+    *queue.data.lock().unwrap() = restored;
+    assert!(crate::queue::retry_scheduled_for(&queue, "first"));
+    let last = next_worker_job(&queue, &processes.current_job_id).unwrap().0.unwrap();
+    assert_eq!(last.id, "last");
+    *processes.cancel_requested.lock().unwrap() = Some(last.id.clone());
+    let result = finalize_active_job_event(&processes, &queue, event("last", DownloadState::Error), || Ok(()));
+    assert_eq!(result.state, DownloadState::Cancelled);
+    let retry = next_worker_job(&queue, &processes.current_job_id).unwrap().0.unwrap();
+    finalize_active_job_event(&processes, &queue, event(&retry.id, DownloadState::Error), || Ok(()));
+    assert!(next_worker_job(&queue, &processes.current_job_id).unwrap().0.is_none());
+}
